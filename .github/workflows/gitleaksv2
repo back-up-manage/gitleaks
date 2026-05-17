@@ -1,0 +1,141 @@
+name: Security scan
+
+# Blocks any push or PR that adds/modifies content with leaked secrets
+# (private keys, AWS keys, .env values, session tokens, DB URLs, etc.).
+#
+# Installs the OSS gitleaks binary directly from GitHub Releases so no
+# license is required (the gitleaks-action wrapper is license-gated for
+# org/private repo usage; the upstream OSS binary is not).
+#
+# A failing scan blocks the push via GitHub's required-status-check
+# branch protection (configure in repo Settings → Branches → dev/main).
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  gitleaks:
+    name: Gitleaks secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so gitleaks can scan every commit, not just HEAD.
+          fetch-depth: 0
+
+      - name: Install Gitleaks (OSS binary from GitHub Releases)
+        run: |
+          set -euo pipefail
+          # Pin to a known-good release tag. Bump when the upstream
+          # ruleset changes materially. Asset name follows
+          # gitleaks_<version>_linux_x64.tar.gz on recent releases.
+          VERSION="8.18.4"
+          TARBALL="gitleaks_${VERSION}_linux_x64.tar.gz"
+          URL="https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/${TARBALL}"
+          echo "Downloading $URL"
+          curl -sSL "$URL" -o gitleaks.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo mv gitleaks /usr/local/bin/
+          gitleaks version
+
+      - name: Scan repository for secrets
+        run: |
+          # `detect` scans the git history + staged changes using the
+          # rules in .gitleaks.toml (custom patterns for EC2 SSH keys,
+          # Monday tokens, Prisma DATABASE_URL, etc.) layered on top of
+          # gitleaks' default ruleset. --exit-code 1 ensures CI fails
+          # on any finding. --verbose prints match context for triage.
+          gitleaks detect \
+            --config=.gitleaks.toml \
+            --exit-code 1 \
+            --verbose \
+            --redact
+
+  file-path-guard:
+    name: Banned-file-path guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check for banned paths in the diff
+        run: |
+          set -e
+          # Compute the diff range. On push events GITHUB_EVENT_BEFORE
+          # is the prior ref; on PRs we diff against the base branch.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="origin/${{ github.base_ref }}"
+            git fetch origin "${{ github.base_ref }}" --depth=1
+            RANGE="$BASE...HEAD"
+          else
+            # Push event — compare HEAD~1...HEAD. If the before ref is a
+            # merge, this still flags anything newly added in the merge.
+            RANGE="${{ github.event.before }}...${{ github.sha }}"
+          fi
+
+          # Files that must never land in the repo regardless of content.
+          # Keep this list in sync with .gitignore's "sensitive" block.
+          FORBIDDEN=$(cat <<'EOF'
+          texts/
+          old-design/
+          screenshots/
+          references/
+          response.json
+          error.txt
+          .auth.json
+          .pem
+          .sql
+          ec2-key
+          situation-room-secret
+          tracker-secrents
+          db-values
+          EOF
+          )
+
+          # Allow-list — paths that match these patterns are exempt from
+          # the FORBIDDEN list above. Keeps the .gitignore !-exception
+          # for Prisma migration history honoured by CI as well, so
+          # `prisma migrate dev` output (server/prisma/migrations/**/*.sql)
+          # doesn't trip the .sql rule.
+          ALLOWED=$(cat <<'EOF'
+          ^server/prisma/migrations/.*\.sql$
+          EOF
+          )
+
+          echo "Scanning diff $RANGE for forbidden paths…"
+          CHANGED=$(git diff --name-only "$RANGE" || true)
+          if [ -z "$CHANGED" ]; then
+            echo "No file changes in diff."
+            exit 0
+          fi
+
+          # Drop allow-listed paths from the candidate set BEFORE running
+          # the forbidden-pattern scan.
+          FILTERED="$CHANGED"
+          while IFS= read -r allow; do
+            [ -z "$allow" ] && continue
+            FILTERED=$(echo "$FILTERED" | grep -vE "$allow" || true)
+          done <<< "$ALLOWED"
+
+          VIOLATIONS=""
+          while IFS= read -r pattern; do
+            [ -z "$pattern" ] && continue
+            matches=$(echo "$FILTERED" | grep -iE "$pattern" || true)
+            if [ -n "$matches" ]; then
+              VIOLATIONS="${VIOLATIONS}${pattern}:\n${matches}\n\n"
+            fi
+          done <<< "$FORBIDDEN"
+
+          if [ -n "$VIOLATIONS" ]; then
+            echo "::error::Diff contains forbidden file paths. Revert the"
+            echo "::error::offending files before pushing. Matches:"
+            echo ""
+            echo -e "$VIOLATIONS"
+            exit 1
+          fi
+
+          echo "No forbidden paths detected."
