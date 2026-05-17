@@ -1,0 +1,142 @@
+# gitleaks config for the Raincode Situation Room repo.
+#
+# Extends gitleaks' default ruleset (AWS keys, GitHub tokens, private
+# keys, JWT, etc.) with custom rules matching this app's specific
+# secret shapes. The file-path guard in security-scan.yml catches the
+# obvious scratch-dir paths; this catches secret *content* even if it's
+# dropped into a "safe-looking" file.
+
+title = "Raincode Situation Room secret rules"
+
+[extend]
+useDefault = true
+
+# ── Custom rules ──────────────────────────────────────────────────────
+
+[[rules]]
+id = "ec2-key-b64"
+description = "Base64-encoded PEM/SSH private key (the shape we leaked last time)"
+regex = '''(?i)(LS0tLS1CRUdJTiBbA-Z ]{0,40}S0VZLS0tLS0t|LS0tLS1CRUdJTiBPUEVOU1NIIFBSSVZBVEUgS0VZLS0tLS0)'''
+tags = ["key", "b64"]
+
+[[rules]]
+id = "ec2-host-pattern"
+description = "Raw EC2 public hostname (use ${{ secrets.EC2_HOST }} in workflows)"
+regex = '''ec2-\d+-\d+-\d+-\d+\.[a-z0-9-]+\.compute\.amazonaws\.com'''
+tags = ["infra"]
+
+[[rules]]
+id = "prisma-database-url"
+description = "Prisma DATABASE_URL with embedded credentials"
+regex = '''(?i)(postgres(?:ql)?|mysql|mongodb)(?:\+srv)?://[^:\s]+:[^@\s]+@'''
+tags = ["database"]
+
+[[rules]]
+id = "monday-api-token"
+description = "Monday.com API token (eyJ…-prefixed JWT, long)"
+regex = '''eyJhbGciOi[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{40,}'''
+tags = ["monday", "jwt"]
+
+[[rules]]
+id = "anthropic-key"
+description = "Anthropic API key"
+regex = '''sk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_-]{40,}'''
+tags = ["anthropic"]
+
+[[rules]]
+id = "google-oauth-client-secret"
+description = "Google OAuth client secret (GOCSPX-…)"
+regex = '''GOCSPX-[A-Za-z0-9_-]{20,}'''
+tags = ["google"]
+
+[[rules]]
+id = "aws-session-auth-json"
+description = "Playwright auth.json session storage blob"
+regex = '''"cookies"\s*:\s*\[\s*\{[^}]*?"domain"[^}]*?"value"[^}]*?\}'''
+tags = ["session", "playwright"]
+
+[[rules]]
+id = "jwt-secret-env"
+description = "Hard-coded JWT signing secret assignment"
+regex = '''(?i)(JWT_SECRET|JWT_REFRESH_SECRET|SESSION_SECRET)\s*[=:]\s*['\"][A-Za-z0-9_+/=-]{24,}['\"]'''
+tags = ["jwt"]
+
+[[rules]]
+id = "tracker-secret-env"
+description = "Tracker API secret env-assignment"
+regex = '''(?i)(TRACKER_(?:API_)?(?:SECRET|TOKEN|KEY))\s*[=:]\s*['\"][A-Za-z0-9_+/=-]{16,}['\"]'''
+tags = ["tracker"]
+
+# ── Allowlists — false positives / intentional public values ──────────
+
+[allowlist]
+description = "Whitelisted paths and patterns"
+paths = [
+  # The Prisma migration SQLs contain hashed columns but no creds.
+  '''server/prisma/migrations/.*\.sql''',
+  # The public RDS CA bundle is safe — no private material.
+  '''server/certs/.*\.pem''',
+  # Our own gitleaks config contains regex literals that look like
+  # keys but are intentional patterns.
+  '''\.gitleaks\.toml''',
+  '''\.github/workflows/security-scan\.yml''',
+  # Deploy workflow assembles DATABASE_URL from AWS Secrets Manager
+  # via Python string concat (`'postgresql://'+u.quote(s['DB_USERNAME'])…`).
+  # No literal creds; the only postgresql:// occurrences are the format
+  # string and the runtime-built DSN.
+  '''\.github/workflows/deploy-prod\.yml''',
+  # The lockfile contains package hashes that look like base64.
+  '''package-lock\.json''',
+  '''server/package-lock\.json''',
+  # Env example / dev templates — contain placeholder DATABASE_URLs
+  # like `postgresql://USER:PASSWORD@HOST:PORT/DATABASE` or the
+  # local-dev default `postgresql://postgres:postgres@localhost:5432/…`.
+  # Real values live only in AWS Secrets Manager / runtime env.
+  '''server/\.env\.example''',
+  '''server/\.env\.temp''',
+  '''server/README\.md''',
+  # Deploy runbook — documents command snippets using `<password>` /
+  # `<host>` angle-bracket placeholders, never real creds.
+  '''docs/.*\.md''',
+  # Production provisioning script — builds DATABASE_URL from shell
+  # vars (`${db_pw}`, `${db_endpoint}`) populated at runtime.
+  '''scripts/situation-room/.*''',
+  # Server-side secrets loader — assembles DATABASE_URL from
+  # `process.env.DB_*` populated by AWS Secrets Manager at boot. The
+  # only `postgresql://` occurrence is the template literal
+  # `postgresql://${user}:${pass}@${host}:${port}/${db}` (no literal
+  # creds anywhere in the file). Allowlist regex 120 should match this
+  # shape generically, but gitleaks treats the multiple `${…}` slots
+  # in user+password+host as ambiguous; pinning the path here is the
+  # more durable fix.
+  '''server/src/lib/secrets\.ts''',
+]
+regexes = [
+  # GitHub Actions secret references (not the actual values).
+  '''\$\{\{\s*secrets\.[A-Z_]+\s*\}\}''',
+  # Docstrings / comments that show the *shape* of a token for example
+  # purposes but never the actual value — always wrapped in `<…>`.
+  '''<(?:your-|example-|sample-)?[A-Za-z_-]+-(?:token|key|secret)>''',
+
+  # ── DATABASE_URL placeholder forms ──────────────────────────────
+  # All-caps user/password placeholder (e.g. USER:PASSWORD, USERNAME:PASSWORD).
+  '''postgres(?:ql)?://[A-Z_][A-Z0-9_]*:[A-Z_][A-Z0-9_]*@''',
+  # lowercase generic placeholders used in docs.
+  '''postgres(?:ql)?://(?:user|username):(?:password|pass)@''',
+  # Template-literal interpolation in password/user position —
+  # covers Python f-strings `{pw}`, JS/TS backticks `${pass}`, and
+  # shell variable expansion `${db_pw}`.
+  '''postgres(?:ql)?://[^:\s'"]*\$?\{[A-Za-z_][^}]*\}[^@\s]*@''',
+  '''postgres(?:ql)?://[^:\s'"]+:\$?\{[A-Za-z_][^}]*\}[^@\s]*@''',
+  # Angle-bracket placeholder in user or password slot (e.g.
+  # `raincode_prod:<password>@`).
+  '''postgres(?:ql)?://[^:\s'"]+:<[^>]+>@''',
+  '''postgres(?:ql)?://<[^>]+>:[^@\s]+@''',
+  # Local-dev DSNs — hostnames `localhost` or `127.0.0.1` never
+  # point at production infrastructure, so credentials in front of
+  # them are dev-only by convention.
+  '''postgres(?:ql)?://[^@\s]+@(?:localhost|127\.0\.0\.1)(?::\d+)?/''',
+  # Dev default Postgres superuser (`postgres:postgres`) — only ever
+  # meaningful on a developer's laptop.
+  '''postgres(?:ql)?://postgres:postgres@''',
+]
